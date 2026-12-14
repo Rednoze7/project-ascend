@@ -3,7 +3,7 @@
   "name": "Project Ascend",
   "short_name": "Ascend",
   "description": "Your personal gym companion. Timetable, workouts, progress, sleep, nutrition and notes, saved on your phone.",
-  "start_url": "./index.html",
+  "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
