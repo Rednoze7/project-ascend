@@ -71,7 +71,8 @@ function encode(d) {
     });
     const h = y.h || {}; let bits = 0; EXPO.forEach((q, i) => { if ((h.e || {})[q.k]) bits |= 1 << i; });
     const ha = arr([h.s === 'clean' ? 1 : h.s === 'slip' ? 2 : 0, nz(h.n), URG.indexOf(h.u) + 1, bits, h.note || '']);
-    const day = trim([Object.keys(x).length ? x : 0, arr([nz(p.b), nz(p.l), nz(p.d), nz(p.s)]), arr([nz(s.h), QUAL.indexOf(s.q) + 1]), nz(y.bw), nz(y.water), y.notes || '', ha]);
+    const ov = y.ov || {}, oa = trim([ov.swap === 'rest' ? 8 : typeof ov.swap === 'number' ? ov.swap + 1 : 0, ov.name || '', ov.wu || 0, ov.wk || 0]); // swap: 0 none, 1-7 weekday+1, 8 rest
+    const day = trim([Object.keys(x).length ? x : 0, arr([nz(p.b), nz(p.l), nz(p.d), nz(p.s)]), arr([nz(s.h), QUAL.indexOf(s.q) + 1]), nz(y.bw), nz(y.water), y.notes || '', ha, oa.length ? oa : 0]);
     if (day.length) out[k] = day;
   });
   return { v: 2, t: d.t || 0, g: nz(d.goal), d: out, s: d.setup ? 1 : 0,
@@ -91,6 +92,7 @@ function decode(o) {
     if (a[4]) y.water = a[4];
     if (a[5]) y.notes = a[5];
     if (a[6]) { const h = a[6]; y.h = { s: ['', 'clean', 'slip'][h[0] || 0] || '', n: v(h[1]), u: URG[(h[2] || 0) - 1] || '', e: {}, note: h[4] || '' }; EXPO.forEach((q, i) => { if ((h[3] || 0) & (1 << i)) y.h.e[q.k] = true; }); }
+    if (a[7]) { const v7 = a[7], o = {}; if (v7[0]) o.swap = v7[0] === 8 ? 'rest' : v7[0] - 1; if (v7[1]) o.name = v7[1]; if (Array.isArray(v7[2])) o.wu = v7[2]; if (Array.isArray(v7[3])) o.wk = v7[3]; if (Object.keys(o).length) y.ov = o; }
     R.days[k] = y;
   });
   regCustom(R.custom);
@@ -114,7 +116,7 @@ async function unpack(code) {
 
 const remDef = () => ({ dOn: false, dT: '18:00', sOn: false, sT: '21:30', mOn: false, mD: 1, mT: '09:00', gOn: true });
 const fresh = () => ({ goal: 150, days: {}, t: 0, setup: false, plan: {}, custom: [], prof: {}, rem: remDef(), acct: { email: '' } });
-let D = load(), fileH = null, fileState = '', idbTimer, fileTimer, wiped = false;
+let D = load(), fileH = null, fileState = '', fileAt = 0, fileSynced = false, fileAsked = false, lastSaved = '', idbTimer, fileTimer, wiped = false;
 function load() {
   try {
     const s = localStorage.getItem(KEY2); if (s) return decode(JSON.parse(s));
@@ -128,7 +130,7 @@ function save() {
   try { localStorage.setItem(KEY2, s); } catch (err) { /* storage blocked */ }
   clearTimeout(idbTimer); idbTimer = setTimeout(() => idbSet('data', s), 500);
   clearTimeout(fileTimer); fileTimer = setTimeout(writeFile, 1200);
-  const n = document.getElementById('saved'); if (n) n.textContent = 'Saved ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  lastSaved = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); refreshBadge();
 }
 const get = p => p.split('.').reduce((o, k) => o == null ? o : o[k], D);
 function set(p, v) {
@@ -137,16 +139,47 @@ function set(p, v) {
   o[a.pop()] = v; save();
 }
 function idb() { return new Promise((res, rej) => { const r = indexedDB.open('projectAscend', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
-async function idbSet(k, v) { if (wiped) return; try { (await idb()).transaction('kv', 'readwrite').objectStore('kv').put(v, k); } catch (err) { /* ignore */ } }
-async function idbGet(k) { try { const db = await idb(); return await new Promise(res => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => res(undefined); }); } catch (err) { return undefined; } }
+async function idbSet(k, v) { if (wiped) return; try { const db = await idb(); await new Promise(res => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = t.onerror = t.onabort = () => res(); }); db.close(); } catch (err) { /* ignore */ } }
+async function idbGet(k) { try { const db = await idb(); const v = await new Promise(res => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => res(undefined); }); db.close(); return v; } catch (err) { return undefined; } }
+async function idbDel(k) { try { const db = await idb(); await new Promise(res => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').delete(k); t.oncomplete = t.onerror = t.onabort = () => res(); }); db.close(); } catch (err) { /* ignore */ } }
 function adopt(nd) { D = nd; const s = JSON.stringify(encode(D)); try { localStorage.setItem(KEY2, s); } catch (err) { /* ignore */ } idbSet('data', s); }
-async function readFile() { // load the backup file if it is newer than what the browser holds
-  try { const t = await (await fileH.getFile()).text(); if (!t.trim()) return false; const nd = decode(JSON.parse(await unpack(t))); if (nd.t > D.t) { adopt(nd); return true; } } catch (err) { /* ignore */ }
+// ----- Backup file on your drive (Chrome / Edge on a computer) -----
+// Why it asks again: the browser keeps the file handle in IndexedDB ("fh") indefinitely, but the PERMISSION to read and write
+// the file is only granted for a session. It is dropped when every tab of the app is closed (or the tab sits in the background
+// for a while), and a page may only ask for it back from a real tap. Chrome 122+ offers "Allow on every visit" in that prompt,
+// and an installed app keeps the permission automatically, but the first request each session still needs a tap.
+// So: the handle is never deleted except by "Stop using this file". boot() only checks the permission quietly, and the first tap
+// in the app (or the header message) asks once and syncs straight away.
+// States: '' = no file linked | 'reconnect' = linked, needs one tap | 'linked' = active this session | 'missing' = moved or deleted
+const fileOK = () => !!window.showSaveFilePicker;
+const fname = () => (fileH && fileH.name) || 'your backup file';
+function fileErr(err) { const n = err && err.name; if (n === 'NotFoundError') fileState = 'missing'; else if (n === 'NotAllowedError' || n === 'SecurityError') fileState = 'reconnect'; }
+function refreshBadge() { // header text: "Saved 10:32", or a tap-to-fix message when the backup file needs attention
+  const n = document.getElementById('saved'); if (!n) return;
+  if (fileH && fileOK() && (fileState === 'reconnect' || fileState === 'missing')) {
+    n.textContent = fileState === 'missing' ? 'Backup file missing. Tap to fix' : 'Backup file: tap to reconnect';
+    n.dataset.act = fileState === 'missing' ? 'link' : 'reauth'; n.style.cssText = 'color:var(--mid);cursor:pointer;padding:12px 6px';
+  } else { n.textContent = lastSaved ? 'Saved ' + lastSaved + (fileState === 'linked' && fileAt ? ' · file synced' : '') : ''; delete n.dataset.act; n.style.cssText = ''; }
+}
+async function filePerm(ask) { // 'granted' | 'prompt' | 'denied'. Asking only works straight after a tap.
+  try { const o = { mode: 'readwrite' }; let p = await fileH.queryPermission(o); if (p !== 'granted' && ask) p = await fileH.requestPermission(o); return p; } catch (err) { return 'prompt'; }
+}
+async function readFile() { // adopt the file's data if it is newer than what the browser holds
+  try { const t = await (await fileH.getFile()).text(); if (!t.trim()) return false; const nd = decode(JSON.parse(await unpack(t))); if (nd.t > D.t) { adopt(nd); return true; } } catch (err) { fileErr(err); }
   return false;
 }
 async function writeFile() {
-  if (!fileH || fileState !== 'linked' || wiped) return;
-  try { const w = await fileH.createWritable(); await w.write(await pack(JSON.stringify(encode(D)))); await w.close(); } catch (err) { fileState = 'reconnect'; }
+  if (!fileH || fileState !== 'linked' || !fileSynced || wiped) return; // never write before the file has been read this session
+  try { const w = await fileH.createWritable(); await w.write(await pack(JSON.stringify(encode(D)))); await w.close(); fileAt = Date.now(); } catch (err) { fileErr(err); }
+  refreshBadge();
+}
+async function fileConnect(ask) { // check or request access, read newer data, then write straight away. Returns true when the file is active.
+  if (!fileH || !fileOK()) return false;
+  if ((await filePerm(ask)) !== 'granted') { fileState = 'reconnect'; refreshBadge(); return false; }
+  fileState = 'linked'; const changed = await readFile();
+  if (fileState === 'linked') { fileSynced = true; await writeFile(); }
+  refreshBadge(); if (changed) render(false); else if (view === 'sync') fillSync();
+  return fileState === 'linked';
 }
 // Runs once at start: asks the browser to protect the data, migrates old data, restores from the mirror / file if they are newer
 async function boot() {
@@ -156,11 +189,8 @@ async function boot() {
   const m = await idbGet('data');
   if (m) { try { const nd = decode(JSON.parse(m)); if (nd.t > D.t) { adopt(nd); changed = true; } } catch (err) { /* ignore */ } }
   else if (Object.keys(D.days).length) idbSet('data', JSON.stringify(encode(D)));
-  const h = await idbGet('fh');
-  if (h) {
-    fileH = h;
-    try { if ((await h.queryPermission({ mode: 'readwrite' })) === 'granted') { fileState = 'linked'; if (await readFile()) changed = true; } else fileState = 'reconnect'; } catch (err) { fileState = 'reconnect'; }
-  }
+  const h = await idbGet('fh'); // the saved handle is kept as it is, whatever the permission says
+  if (h && fileOK()) { fileH = h; await fileConnect(false); }
   if (changed) render(); else if (view === 'sync') fillSync();
 }
 
@@ -179,10 +209,14 @@ const LONG = { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }
 const num = v => (v === '' || v == null || isNaN(v)) ? 0 : +v;
 const avg = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0;
 const r1 = n => Math.round(n * 10) / 10;
-// Today's plan comes from the timetable the user set up (D.plan, keyed by weekday 0-6)
+// Plan for one date = the weekly timetable (D.plan, keyed by weekday 0-6) with that date's one-off override applied on top.
+// Override lives at D.days[date].ov = { swap: 0-6 | 'rest', name: '...', wu: [exercise ids], wk: [exercise ids] }. D.plan is never changed by it.
+const ovOf = k => (D.days[k] || {}).ov || {};
+const ovActive = ov => ov.swap !== undefined || !!ov.wu || !!ov.wk || !!ov.name;
 const plan = k => {
-  const p = (D.plan || {})[pd(k).getDay()] || {}, g = a => (a || []).map(id => LIB[id]).filter(Boolean);
-  return !p.r && ((p.k || []).length || (p.u || []).length) ? { name: p.n || 'Workout', rec: false, wu: g(p.u), wk: g(p.k) } : { name: 'Rest day', rec: true, wu: [], wk: [LIB['optional-walking']] };
+  const ov = ovOf(k), wd = ov.swap === undefined ? pd(k).getDay() : ov.swap, p = wd === 'rest' ? {} : (D.plan || {})[wd] || {}, off = !!p.r || !p.k && !p.u;
+  const ids = a => (a || []).filter(id => LIB[id]), u = ids(ov.wu || (off ? [] : p.u)), kk = ids(ov.wk || (off ? [] : p.k)), g = a => a.map(id => LIB[id]), custom = ovActive(ov);
+  return u.length || kk.length ? { name: ov.name || (off ? '' : p.n) || 'Workout', rec: false, wu: g(u), wk: g(kk), uIds: u, kIds: kk, custom } : { name: 'Rest day', rec: true, wu: [], wk: [LIB['optional-walking']], uIds: [], kIds: [], custom };
 };
 const keys = () => Object.keys(D.days).sort();
 const first = () => keys()[0] || null;
@@ -329,6 +363,7 @@ function dayHTML(k, noHead) {
   const pl = plan(k), sec = (t, a) => a.length ? `<h3 class="sec-h">${t}</h3>${a.map(i => exCard(k, i)).join('')}` : '';
   return `<div class="day" id="detail">${noHead ? '' : `<div class="dayhead"><div><h2>${fmtD(k, LONG)}</h2><p class="muted">${pl.name}</p></div></div>`}
   <div class="dc" style="text-align:left;margin-bottom:8px"><b data-comp="${k}"></b> <small>of this day's checklist</small><div class="bar"><i data-compbar="${k}"></i></div></div>
+  ${dayControls(k, pl)}
   ${pl.rec ? '<p class="muted">Recovery day: walking is optional. Log hydration, sleep and notes below.</p>' : ''}
   ${sec('Warm-up', pl.wu)}${sec(pl.rec ? 'Optional activity' : 'Workout' + (pl.mins ? ` (${pl.mins} minutes)` : ''), pl.wk)}
   <h3 class="sec-h">Daily tracking</h3><div class="two">${nutBlock(k)}${sleepBlock(k)}</div><div class="two">${weightBlock(k)}${notesBlock(k)}</div></div>`;
@@ -496,6 +531,7 @@ document.addEventListener('input', ev => {
   if (!p) return;
   set(p, t.type === 'checkbox' ? t.checked : t.type === 'number' ? (t.value === '' ? '' : +t.value) : t.value);
   if (p.indexOf('rem.') === 0) armRem();
+  if (/\.ov\.name$/.test(p)) ovDirty = true;
   live();
 });
 document.addEventListener('change', ev => {
@@ -533,10 +569,10 @@ async function fillSync() {
   const out = $('#codeout'); if (!out) return;
   const code = await pack(JSON.stringify(encode(D)));
   out.value = code; $('#codeinfo').textContent = `${code.length.toLocaleString()} characters · ${Object.keys(D.days).length} days of data`;
-  const per = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted().catch(() => false) : false, sup = !!window.showSaveFilePicker;
-  const fs = !sup ? 'Not available in this browser. Use "Download as file" or the code.' : fileState === 'linked' ? 'Linked. Your data is rewritten to the file after every change.' : fileState === 'reconnect' ? 'Linked, but the browser needs your permission again.' : 'Not linked';
-  $('#storeinfo').innerHTML = `<table><tr><th>Stored in this browser</th><td>${r1((localStorage.getItem(KEY2) || '').length / 1024)} KB</td></tr><tr><th>Clean-up protection</th><td>${per ? 'Protected' : 'Standard (clearing site data erases it)'}</td></tr><tr><th>Backup file on your drive</th><td>${fs}</td></tr></table>`;
-  $('#filebtns').innerHTML = sup ? `<button class="btn" data-act="link">${fileState === 'reconnect' ? 'Reconnect backup file' : fileState === 'linked' ? 'Link a different file' : 'Link a backup file'}</button>` : '';
+  const per = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted().catch(() => false) : false, sup = fileOK(), at = fileAt ? new Date(fileAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  const fs = !sup ? 'Not available in this browser (Chrome or Edge on a computer). Use "Download as file" or the code.' : !fileH ? 'Not linked yet' : fileState === 'linked' ? `Active this session: ${esc(fname())}. ${at ? 'Last saved ' + at + '.' : 'Saved again after your next change.'}` : fileState === 'missing' ? `${esc(fname())} was moved or deleted. Link it again.` : `Linked to ${esc(fname())}. Tap Reconnect once this session to allow access.`;
+  $('#storeinfo').innerHTML = `<table><tr><th>Stored in this browser</th><td>${r1((localStorage.getItem(KEY2) || '').length / 1024)} KB</td></tr><tr><th>Clean-up protection</th><td>${per ? 'Protected' : 'Standard (clearing site data erases it)'}</td></tr><tr><th>Backup file on your drive</th><td>${fs}</td></tr></table>${sup ? '<small style="margin-top:8px">Browsers only keep file access for a session. When Chrome asks, choose "Allow on every visit". An installed app remembers it automatically.</small>' : ''}`;
+  $('#filebtns').innerHTML = !sup ? '' : !fileH ? '<button class="btn" data-act="link">Link a backup file</button>' : fileState === 'reconnect' ? '<button class="btn pri" data-act="reauth">Reconnect backup file</button><button class="btn" data-act="unlink">Stop using this file</button>' : fileState === 'missing' ? '<button class="btn pri" data-act="link">Link the file again</button><button class="btn" data-act="unlink">Stop using this file</button>' : '<button class="btn" data-act="link">Link a different file</button><button class="btn" data-act="unlink">Stop using this file</button>';
 }
 async function doCopy() {
   const o = $('#codeout'); o.select();
@@ -559,12 +595,14 @@ function doUndo() {
   try { const p = localStorage.getItem(PREV); if (!p) throw new Error('none'); D = decode(JSON.parse(p)); save(); render(); msg('Previous data restored.'); } catch (err) { msg('Nothing to undo.'); }
 }
 async function doLink() {
+  if (!fileOK()) return;
   try {
-    let changed = false;
-    if (fileH && fileState === 'reconnect') { if ((await fileH.requestPermission({ mode: 'readwrite' })) !== 'granted') throw new Error('denied'); fileState = 'linked'; changed = await readFile(); }
-    else { fileH = await showSaveFilePicker({ suggestedName: 'project-ascend-data.txt', types: [{ description: 'Text file', accept: { 'text/plain': ['.txt'] } }] }); await idbSet('fh', fileH); fileState = 'linked'; }
-    await writeFile(); if (changed) render(); else fillSync(); msg('Backup file linked.');
-  } catch (err) { msg('No backup file was linked.'); }
+    if (fileH && fileState === 'reconnect') { fileAsked = true; const ok = await fileConnect(true); msg(ok ? 'Backup file connected and synced.' : 'Permission was not given. Your data is still saved in the app.'); fillSync(); return; }
+    const h = await showSaveFilePicker({ suggestedName: 'project-ascend-data.txt', types: [{ description: 'Text file', accept: { 'text/plain': ['.txt'] } }] });
+    await idbSet('fh', h); fileH = h; fileState = 'linked'; fileAsked = true; fileSynced = false;
+    const changed = await readFile(); fileSynced = true; await writeFile(); refreshBadge();
+    if (changed) render(false); else fillSync(); msg('Backup file linked.');
+  } catch (err) { if (!err || err.name !== 'AbortError') msg('Could not link the file. Your data is still saved in the app.'); }
 }
 // Flush the mirror and file when the tab is hidden or closed
 document.addEventListener('visibilitychange', () => { if (document.hidden) { idbSet('data', JSON.stringify(encode(D))); writeFile(); } });
@@ -574,7 +612,8 @@ window.addEventListener('pagehide', () => idbSet('data', JSON.stringify(encode(D
 const LOGO = n => `<svg width="${n}" height="${n}" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#121826"/><path d="M16 52l16-16 16 16" fill="none" stroke="#2f507a" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 38l16-16 16 16" fill="none" stroke="#5aa9ff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 const toast = t => { const n = $('#toast'); n.textContent = t; n.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => n.classList.remove('show'), 2600); };
 function openSheet(html, cls) { const s = $('#sheet'); s.className = 'open ' + (cls || ''); s.innerHTML = `<div class="shade" data-act="shut"></div><div class="panel" role="dialog" aria-modal="true">${html}</div>`; }
-function closeSheet() { const s = $('#sheet'); s.className = ''; s.innerHTML = ''; }
+let ovDirty = false;
+function closeSheet() { const s = $('#sheet'); s.className = ''; s.innerHTML = ''; if (ovDirty) { ovDirty = false; render(false); } }
 let ip = null; // install prompt (Android Chrome)
 window.addEventListener('beforeinstallprompt', ev => { ev.preventDefault(); ip = ev; if (view === 'more') render(false); });
 
@@ -591,16 +630,16 @@ function ttHTML() {
   ${train ? `<label class="fl" style="margin-top:12px"><span>Day name (optional)</span>${field(`plan.${d}.n`, 'text', 'e.g. Upper body')}</label>${list('u', 'Warm-up', 'Add warm-up')}${list('k', 'Exercises', 'Add exercises')}` : '<p class="muted" style="margin-top:10px">Rest day: optional walking, sleep, water and notes.</p>'}</div>`;
 }
 // --- Exercise picker with search ---
-function openPicker(d, key) {
-  pk = { d, key, q: '', cat: key === 'u' ? 'Warm-up & Mobility' : 'All', form: false };
-  openSheet(`<div class="phead"><h3>${key === 'u' ? 'Warm-up' : 'Exercises'} for ${DAYS[d]}</h3><button class="btn" data-act="shut">Done</button></div><input id="psearch" type="search" placeholder="Search ${Object.keys(LIB).length} exercises" autocomplete="off"><div class="chips" id="pchips" style="margin-top:10px"></div><div id="plist"></div>`, 'tall');
+function openPicker(d, key, date) { // date set = edit that one date's override, not the weekly timetable
+  pk = { d, key, date: date || '', q: '', cat: key === 'u' ? 'Warm-up & Mobility' : 'All', form: false };
+  openSheet(`<div class="phead"><h3>${key === 'u' ? 'Warm-up' : 'Exercises'} for ${date ? fmtD(date) : DAYS[d]}</h3><button class="btn" data-act="shut">Done</button></div><input id="psearch" type="search" placeholder="Search ${Object.keys(LIB).length} exercises" autocomplete="off"><div class="chips" id="pchips" style="margin-top:10px"></div><div id="plist"></div>`, 'tall');
   fillPicker();
 }
 function fillPicker() {
-  const q = pk.q.trim().toLowerCase(), toks = q.split(/\s+/).filter(Boolean), cur = pday(pk.d)[pk.key] || [];
-  const res = Object.values(LIB).filter(x => toks.every(t => x.n.toLowerCase().includes(t)) && (q || pk.cat === 'All' || x.c === pk.cat))
-    .sort((a, b) => (q ? (+b.n.toLowerCase().startsWith(q)) - (+a.n.toLowerCase().startsWith(q)) : 0) || a.n.localeCompare(b.n));
-  $('#pchips').innerHTML = ['All', ...CATS].map(c => `<button class="chip ${c === pk.cat && !q ? 'on' : ''}" data-act="pcat" data-c="${esc(c)}">${esc(c)}</button>`).join('');
+  const q = pk.q.trim().toLowerCase(), toks = q.split(/\s+/).filter(Boolean), cur = pk.date ? (pk.key === 'u' ? plan(pk.date).uIds : plan(pk.date).kIds) : (pday(pk.d)[pk.key] || []);
+  const res = Object.values(LIB).filter(x => toks.every(t => x.n.toLowerCase().includes(t)) && (q || (pk.cat === '@sel' ? cur.includes(x.id) : pk.cat === 'All' || x.c === pk.cat)))
+    .sort((a, b) => (q ? (+b.n.toLowerCase().startsWith(q)) - (+a.n.toLowerCase().startsWith(q)) : pk.cat === '@sel' ? cur.indexOf(a.id) - cur.indexOf(b.id) : 0) || a.n.localeCompare(b.n));
+  $('#pchips').innerHTML = [['@sel', 'Selected (' + cur.length + ')'], ['All', 'All'], ...CATS.map(c => [c, c])].map(([c, t]) => `<button class="chip ${c === pk.cat && !q ? 'on' : ''}" data-act="pcat" data-c="${esc(c)}">${esc(t)}</button>`).join('');
   $('#plist').innerHTML = res.slice(0, 120).map(x => `<button class="prow ${cur.includes(x.id) ? 'on' : ''}" data-act="ptog" data-id="${x.id}"><span><b>${esc(x.n)}</b><small>${esc(x.c)} · ${TYPE[x.t]}</small></span><i class="tick"></i></button>`).join('')
     + (res.length > 120 ? `<p class="muted" style="padding:8px 0">Showing 120 of ${res.length}. Type to narrow it down.</p>` : '') + (res.length ? '' : '<p class="empty">No exercise found.</p>')
     + `<button class="btn wide" data-act="cform">${pk.form ? 'Hide' : '+ Create your own exercise'}</button>`
@@ -658,13 +697,13 @@ const ACT = {
   mv: b => { const a = pday(ttDay)[b.dataset.key], i = +b.dataset.i, j = i + +b.dataset.n; [a[i], a[j]] = [a[j], a[i]]; save(); render(false); },
   rm: b => { pday(ttDay)[b.dataset.key].splice(+b.dataset.i, 1); save(); render(false); },
   addx: b => openPicker(ttDay, b.dataset.key),
-  pcat: b => { pk.cat = b.dataset.c; fillPicker(); },
-  ptog: b => { const a = pday(pk.d)[pk.key] || (pday(pk.d)[pk.key] = []), id = b.dataset.id, i = a.indexOf(id); if (i < 0) a.push(id); else a.splice(i, 1); save(); fillPicker(); render(false); },
+  pcat: b => { pk.cat = b.dataset.c; pk.q = ''; const i = $('#psearch'); if (i) i.value = ''; fillPicker(); },
+  ptog: b => { const a = pk.date ? ovEdit(pk.date, pk.key) : (pday(pk.d)[pk.key] || (pday(pk.d)[pk.key] = [])), id = b.dataset.id, i = a.indexOf(id); if (i < 0) a.push(id); else a.splice(i, 1); save(); fillPicker(); render(false); },
   cform: () => { pk.form = !pk.form; fillPicker(); },
   cadd: () => {
     const n = $('#cname').value.trim(), id = slug(n); if (!id) return toast('Enter a name first');
     if (!LIB[id]) { const t = $('#ctype').value; LIB[id] = { id, n, t, c: 'Custom' }; D.custom.push({ id, n, t }); if (!CATS.includes('Custom')) CATS.push('Custom'); }
-    const a = pday(pk.d)[pk.key]; if (!a.includes(id)) a.push(id);
+    const a = pk.date ? ovEdit(pk.date, pk.key) : pday(pk.d)[pk.key]; if (!a.includes(id)) a.push(id);
     save(); pk.form = false; pk.q = ''; $('#psearch').value = ''; fillPicker(); render(false); toast('Added ' + n);
   },
   sunext: () => { su++; render(); window.scrollTo(0, 0); },
@@ -857,7 +896,7 @@ async function buildPdf(a, b, o) {
   const flushGap = () => { if (gapA) { txt(gapA === gapB ? `${fmtD(gapA, LONG)}: no entries` : `${fmtD(gapA)} to ${fmtD(gapB)}: no entries`, 8.5, 'italic', GREY, 0, 3); gapA = gapB = ''; } };
   d.rows.forEach(r => {
     const ln = dayLines(r); if (!ln.length) { if (!gapA) gapA = r.k; gapB = r.k; return; } flushGap();
-    need(44); doc.setFillColor(238, 242, 247); doc.rect(M, y, CW, 17, 'F'); doc.setFont('helvetica', 'bold'); doc.setFontSize(9.5); doc.setTextColor(...INK); doc.text(L(`${fmtD(r.k, LONG)}  |  ${r.pl.name}  |  ${r.c}% complete`), M + 6, y + 12); y += 21;
+    need(44); doc.setFillColor(238, 242, 247); doc.rect(M, y, CW, 17, 'F'); doc.setFont('helvetica', 'bold'); doc.setFontSize(9.5); doc.setTextColor(...INK); doc.text(L(`${fmtD(r.k, LONG)}  |  ${r.pl.name}${r.pl.custom ? ' (changed for this date)' : ''}  |  ${r.c}% complete`), M + 6, y + 12); y += 21;
     ln.forEach(l => txt(l, 9, 'normal', INK, 6, 1)); y += 5;
   }); flushGap();
   sec('AI feedback prompt'); txt('Paste this into an AI chat together with this PDF.', 9, 'italic', GREY, 0, 4); txt(aiPrompt(d, o), 8.5);
@@ -1005,6 +1044,48 @@ document.addEventListener('keydown', ev => { if (ev.key === 'Enter' && ev.target
 document.addEventListener('visibilitychange', () => { if (document.hidden) { hiddenAt = Date.now(); pushSched(); } else { if (hasPin() && started && Date.now() - hiddenAt > 120000) showLock(); checkDue(); } });
 setInterval(() => { if (started) checkDue(); }, 60000);
 if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', ev => { if (ev.data && ev.data.go) goTo(ev.data.go); });
+
+/* ---------- 15. ONE-OFF CHANGES FOR A SINGLE DATE ---------- */
+// Everything here edits D.days[date].ov only. The weekly timetable (D.plan) is never touched.
+function tidyDay(k) { if (D.days[k] && !Object.keys(D.days[k]).length) delete D.days[k]; }
+function ovEdit(k, key) { // mutable override list ('u' warm-up / 'k' exercises); starts as a copy of what the date shows now
+  const y = D.days[k] || (D.days[k] = {}), ov = y.ov || (y.ov = {}), f = key === 'u' ? 'wu' : 'wk';
+  if (!ov[f]) ov[f] = (key === 'u' ? plan(k).uIds : plan(k).kIds).slice();
+  return ov[f];
+}
+function dayControls(k, pl) {
+  const ov = ovOf(k), has = ovActive(ov), when = k === todayK() ? 'today' : 'this date';
+  const what = ov.swap === undefined ? '' : ov.swap === 'rest' ? 'swapped to a rest day' : `swapped to ${DAYS[ov.swap]}'s plan`, edits = ov.wu || ov.wk ? 'your own exercise changes' : '';
+  return `<div class="row2" style="margin:4px 0 8px"><button class="btn" data-act="swap" data-k="${k}">Swap day</button><button class="btn" data-act="addtoday" data-k="${k}">+ Exercises (${when})</button></div>
+  <div class="row2" style="margin:0 0 12px"><button class="btn" data-act="addwu" data-k="${k}">+ Warm-up (${when})</button>${has ? `<button class="btn" data-act="ovreset" data-k="${k}">Reset to normal</button>` : '<span></span>'}</div>
+  ${has ? `<p class="muted" style="margin-bottom:10px">Custom for this date only${what || edits ? ': ' + [what, edits].filter(Boolean).join(' with ') : ''}. Your weekly timetable is unchanged.</p>` : ''}`;
+}
+Object.assign(ACT, {
+  swap: b => {
+    const k = b.dataset.k, ov = ovOf(k), nat = pd(k).getDay(), cur = ov.swap === undefined ? nat : ov.swap;
+    const row = (v, t, sub) => `<button class="prow ${String(cur) === String(v) ? 'on' : ''}" data-act="ovswap" data-k="${k}" data-v="${v}"><span><b>${t}</b><small>${sub}</small></span><i class="tick"></i></button>`;
+    openSheet(`<div class="phead"><h3>Swap day</h3><button class="btn" data-act="shut">Done</button></div><p class="muted" style="margin-bottom:8px">Changes only ${fmtD(k)}. Your weekly timetable stays the same.</p>
+    ${DORDER.map(d => { const p = (D.plan || {})[d], tr = p && !p.r && ((p.k || []).length || (p.u || []).length); return row(d, DAYS[d] + (d === nat ? ' (normal for this date)' : ''), tr ? `${esc(p.n || 'Workout')}, ${(p.k || []).length} exercises` : 'Rest day'); }).join('')}${row('rest', 'Rest day', 'No workout on this date')}
+    <label class="fl" style="margin-top:12px"><span>Name for this day (optional)</span>${field(`days.${k}.ov.name`, 'text', 'e.g. Arms, light knee day')}</label>${ovActive(ov) ? `<button class="btn wide" data-act="ovreset" data-k="${k}">Reset to normal</button>` : ''}`, 'tall');
+  },
+  ovswap: b => { // pick another weekday's plan (or rest) for this date; earlier list edits on the date are cleared, the name is kept
+    const k = b.dataset.k, v = b.dataset.v, y = D.days[k] || (D.days[k] = {}), nm = (y.ov || {}).name; delete y.ov;
+    if (v === 'rest') y.ov = { swap: 'rest' }; else if (+v !== pd(k).getDay()) y.ov = { swap: +v };
+    if (nm) (y.ov = y.ov || {}).name = nm;
+    tidyDay(k); save(); ovDirty = false; closeSheet(); render(false); toast(v === 'rest' ? 'Rest day for this date only' : 'Plan swapped for this date only');
+  },
+  ovreset: b => { const k = b.dataset.k, y = D.days[k]; if (y) delete y.ov; tidyDay(k); save(); ovDirty = false; closeSheet(); render(false); toast('Back to your normal plan'); },
+  addtoday: b => openPicker(0, 'k', b.dataset.k),
+  addwu: b => openPicker(0, 'u', b.dataset.k)
+});
+
+/* ---------- 16. BACKUP FILE: RECONNECT ---------- */
+Object.assign(ACT, {
+  reauth: async () => { fileAsked = true; const ok = await fileConnect(true); toast(ok ? 'Backup file connected and synced' : 'Permission not given. Your data is still saved in the app.'); if (view === 'sync') fillSync(); },
+  unlink: async () => { fileH = null; fileState = ''; fileSynced = false; await idbDel('fh'); refreshBadge(); fillSync(); toast('Backup file unlinked. The file itself was not touched.'); }
+});
+// The first tap in a session asks the browser once for access to an already linked file, so you never have to hunt for a button.
+document.addEventListener('click', () => { if (started && fileH && fileState === 'reconnect' && !fileAsked) { fileAsked = true; fileConnect(true); } }, true);
 
 /* ---------- 9. START ---------- */
 if (hasPin()) showLock(); else start();
